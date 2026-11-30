@@ -29,8 +29,27 @@ pub struct Environment {
     pub server: Server,
 }
 
+/// Variables that describe the graphical session.  Makima reinitializes when one of them changes
+/// in the systemd user environment, as when a session starts or ends.
+const SESSION_VARIABLES: [&str; 4] = [
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+];
+
+/// Interval between two reads of the systemd user environment.  The user manager does not signal
+/// changes to its environment, so Makima reads it again to notice a session that starts or ends.
+const SESSION_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Variables set on the process at startup, which take precedence over the systemd user
+/// environment.
+type ProcessVariables = std::collections::HashMap<std::ffi::OsString, std::ffi::OsString>;
+
 pub async fn start_monitoring_udev(config_files: Vec<Config>, mut tasks: Vec<JoinHandle<()>>) {
-    let environment = set_environment();
+    let process_variables = get_process_variables();
+    let mut session = get_session(&process_variables);
+    let mut environment = set_environment();
     launch_tasks(&config_files, &mut tasks, environment.clone());
     let mut monitor = tokio_udev::AsyncMonitorSocket::new(
         tokio_udev::MonitorBuilder::new()
@@ -41,8 +60,28 @@ pub async fn start_monitoring_udev(config_files: Vec<Config>, mut tasks: Vec<Joi
             .unwrap(),
     )
     .unwrap();
-    while let Some(Ok(event)) = monitor.next().await {
-        if is_mapped(&event.device(), &config_files) {
+    let mut session_check = tokio::time::interval_at(
+        tokio::time::Instant::now() + SESSION_CHECK_INTERVAL,
+        SESSION_CHECK_INTERVAL,
+    );
+    loop {
+        let reinitialize = tokio::select! {
+            event = monitor.next() => match event {
+                Some(Ok(event)) => is_mapped(&event.device(), &config_files),
+                _ => break,
+            },
+            _ = session_check.tick() => {
+                let current_session = get_session(&process_variables);
+                if current_session != session {
+                    session = current_session;
+                    environment = set_environment();
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if reinitialize {
             println!("---------------------\n\nReinitializing...\n");
             for task in &tasks {
                 task.abort();
@@ -163,37 +202,46 @@ pub async fn start_reader(reader: EventReader) {
     reader.start().await;
 }
 
-fn set_environment() -> Environment {
-    match env::var("DBUS_SESSION_BUS_ADDRESS") {
-        Ok(_) => copy_variables(),
-        Err(_) => {
-            let uid = Command::new("sh").arg("-c").arg("id -u").output().unwrap();
-            let uid_number = std::str::from_utf8(uid.stdout.as_slice()).unwrap().trim();
-            if uid_number != "0" {
-                let bus_address = format!("unix:path=/run/user/{}/bus", uid_number);
-                env::set_var("DBUS_SESSION_BUS_ADDRESS", bus_address);
-                copy_variables()
-            } else {
-                println!("Warning: unable to inherit user environment.\n\
-                        Launch Makima with 'sudo -E makima' or make sure that your systemd unit is running with the 'User=<username>' parameter.\n");
-            }
+/// Returns the variables set on the process at startup, or `None` if Makima can't inherit the
+/// user environment.  `DBUS_SESSION_BUS_ADDRESS` counts as set at startup, since it is set here
+/// for a user that lacks it.
+fn get_process_variables() -> Option<ProcessVariables> {
+    if env::var("DBUS_SESSION_BUS_ADDRESS").is_err() {
+        let uid = Command::new("sh").arg("-c").arg("id -u").output().unwrap();
+        let uid_number = std::str::from_utf8(uid.stdout.as_slice()).unwrap().trim();
+        if uid_number != "0" {
+            let bus_address = format!("unix:path=/run/user/{}/bus", uid_number);
+            env::set_var("DBUS_SESSION_BUS_ADDRESS", bus_address);
+        } else {
+            println!("Warning: unable to inherit user environment.\n\
+                    Launch Makima with 'sudo -E makima' or make sure that your systemd unit is running with the 'User=<username>' parameter.\n");
+            return None;
         }
-    };
-    if let (Err(env::VarError::NotPresent), Ok(_)) =
-        (env::var("XDG_SESSION_TYPE"), env::var("WAYLAND_DISPLAY"))
-    {
-        env::set_var("XDG_SESSION_TYPE", "wayland")
     }
+    Some(env::vars_os().collect())
+}
+
+/// Copies the user environment again, if Makima inherits it, and returns the values of
+/// `SESSION_VARIABLES`.
+fn get_session(process_variables: &Option<ProcessVariables>) -> Vec<Option<std::ffi::OsString>> {
+    if let Some(process_variables) = process_variables {
+        copy_variables(process_variables);
+    }
+    SESSION_VARIABLES.iter().map(env::var_os).collect()
+}
+
+fn set_environment() -> Environment {
+    let session_type = match (env::var("XDG_SESSION_TYPE"), env::var("WAYLAND_DISPLAY")) {
+        (Err(env::VarError::NotPresent), Ok(_)) => Ok(String::from("wayland")),
+        (session_type, _) => session_type,
+    };
 
     let supported_compositors = vec!["Hyprland", "sway", "KDE", "niri"]
         .into_iter()
         .map(|str| String::from(str))
         .collect::<Vec<String>>();
     let (x11, wayland) = (String::from("x11"), String::from("wayland"));
-    let server: Server = match (
-        env::var("XDG_SESSION_TYPE"),
-        env::var("XDG_CURRENT_DESKTOP"),
-    ) {
+    let server: Server = match (session_type, env::var("XDG_CURRENT_DESKTOP")) {
         (Ok(session), Ok(desktop))
             if session == wayland && supported_compositors.contains(&desktop) =>
         {
@@ -228,9 +276,8 @@ fn set_environment() -> Environment {
         }
         (Err(_), _) => {
             println!("Warning: unable to retrieve the session type based on XDG_SESSION_TYPE or WAYLAND_DISPLAY env vars.\n\
-                    Is your Wayland compositor or X server running?\n\
-                    Exiting Makima.");
-            std::process::exit(0);
+                    Won't be able to change bindings according to the active window until a graphical session exports them to the systemd user environment.\n");
+            Server::Failed
         }
         _ => Server::Failed,
     };
@@ -242,7 +289,11 @@ fn set_environment() -> Environment {
     }
 }
 
-fn copy_variables() {
+/// Sets the process environment to the variables set at startup, plus those of the systemd user
+/// environment that were not set at startup.  `PATH` gets the directories of both, those of the
+/// user environment first.  Variables copied by an earlier call that the user environment no
+/// longer has, such as those of a session that ended, are removed.
+fn copy_variables(process_variables: &ProcessVariables) {
     let command = Command::new("sh")
         .arg("-c")
         .arg("systemctl --user show-environment")
@@ -252,13 +303,31 @@ fn copy_variables() {
         .unwrap()
         .split("\n")
         .collect::<Vec<&str>>();
+    let mut variables = process_variables.clone();
     for var in vars {
         if let Some((variable, value)) = var.split_once("=") {
-            if let Err(env::VarError::NotPresent) = env::var(variable) {
-                env::set_var(variable, value);
-            } else if variable == "PATH" {
-                env::set_var("PATH", format!("{}:{}", value, env::var("PATH").unwrap()));
+            match process_variables.get(std::ffi::OsStr::new(variable)) {
+                None => {
+                    variables.insert(variable.into(), value.into());
+                }
+                Some(path) if variable == "PATH" => {
+                    let mut paths = std::ffi::OsString::from(value);
+                    paths.push(":");
+                    paths.push(path);
+                    variables.insert(variable.into(), paths);
+                }
+                Some(_) => {}
             }
+        }
+    }
+    for (variable, _) in env::vars_os() {
+        if !variables.contains_key(&variable) {
+            env::remove_var(variable);
+        }
+    }
+    for (variable, value) in variables {
+        if env::var_os(&variable).as_ref() != Some(&value) {
+            env::set_var(variable, value);
         }
     }
 }

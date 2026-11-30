@@ -66,7 +66,8 @@ Move the file into `/etc/systemd/system`, then run `systemctl daemon-reload`.\
 After this, you can start and stop Makima with `systemctl start/stop makima` or you can enable/disable it on startup with `systemctl enable/disable makima`. If you change the config files and you want the changes to take place, restart Makima with `systemctl restart makima`.
 
 > [!NOTE]
-> When running as a systemd service, Makima inherits your systemd user environment, not your shell environment (you can see it with `systemctl --user show-environment`). If you need to pass env variables to it, do so by adding them to the unit file with `Environment=VARIABLE=value`.
+> When running as a systemd service, Makima inherits your systemd user environment, not your shell environment (you can see it with `systemctl --user show-environment`). If you need to pass env variables to it, do so by adding them to the unit file with `Environment=VARIABLE=value`.\
+> Makima reads the systemd user environment again every few seconds, so it can start before your graphical session: until the session exports its variables there, application-specific bindings are disabled.
 
 - **Run Makima as root with `sudo -E makima`.**\
 Navigate into the directory of the executable and use `sudo -E ./makima`.\
