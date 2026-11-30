@@ -159,6 +159,22 @@ pub fn launch_tasks(
     }
 }
 
+/// Returns the server of a supported compositor, or `Server::Unsupported` if the tool that Makima
+/// needs to find the active window on that compositor is missing.
+fn get_compositor_server(desktop: String) -> Server {
+    if desktop == String::from("KDE") {
+        if let Err(_) = Command::new("kdotool").output() {
+            println!(
+                "Running on KDE but kdotool doesn't seem to be installed.\n\
+                    Won't be able to change bindings according to the active window.\n"
+            );
+            return Server::Unsupported;
+        }
+    }
+    println!("Running on {}, per application bindings enabled.", desktop);
+    Server::Connected(desktop)
+}
+
 pub async fn start_reader(reader: EventReader) {
     reader.start().await;
 }
@@ -197,25 +213,21 @@ fn set_environment() -> Environment {
         (Ok(session), Ok(desktop))
             if session == wayland && supported_compositors.contains(&desktop) =>
         {
-            let server = 'a: {
-                if desktop == String::from("KDE") {
-                    if let Err(_) = Command::new("kdotool").output() {
-                        println!(
-                            "Running on KDE but kdotool doesn't seem to be installed.\n\
-                                Won't be able to change bindings according to the active window.\n"
-                        );
-                        break 'a Server::Unsupported;
-                    }
-                }
-                println!("Running on {}, per application bindings enabled.", desktop);
-                Server::Connected(desktop)
-            };
-            server
+            get_compositor_server(desktop)
         }
         (Ok(session), Ok(desktop)) if session == wayland => {
-            println!("Warning: unsupported compositor: {}, won't be able to change bindings according to the active window.\n\
-                    Currently supported desktops: Hyprland, Sway, Niri, Plasma/KWin, X11.\n", desktop);
-            Server::Unsupported
+            // XDG_CURRENT_DESKTOP can list several desktops, as in sway:wlroots
+            match desktop
+                .split(':')
+                .find(|name| supported_compositors.contains(&name.to_string()))
+            {
+                Some(compositor) => get_compositor_server(compositor.to_string()),
+                None => {
+                    println!("Warning: unsupported compositor: {}, won't be able to change bindings according to the active window.\n\
+                            Currently supported desktops: Hyprland, Sway, Niri, Plasma/KWin, X11.\n", desktop);
+                    Server::Unsupported
+                }
+            }
         }
         (Ok(session), _) if session == x11 => {
             println!("Running on X11, per application bindings enabled.");
